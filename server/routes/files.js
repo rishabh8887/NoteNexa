@@ -1,0 +1,115 @@
+const express = require('express');
+const multer = require('multer');
+const { ObjectId } = require('mongodb');
+const mime = require('mime-types');
+const FileMeta = require('../models/FileMeta');
+
+const router = express.Router();
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 50 * 1024 * 1024 } }); // 50MB
+
+// POST /api/files/upload
+router.post('/upload', upload.single('file'), async (req, res) => {
+  try {
+    if (!req.file) return res.status(400).json({ error: 'No file provided' });
+
+    const db = req.app.locals.db;
+    const GridFSBucket = req.app.locals.GridFSBucket;
+    if (!db || !GridFSBucket) {
+      console.error('Database or GridFSBucket not initialized on app.locals');
+      return res.status(500).json({ error: 'Server not initialized' });
+    }
+
+    const bucket = new GridFSBucket(db, { bucketName: 'documents' });
+
+    const filename = req.file.originalname;
+    const contentType = req.file.mimetype || mime.lookup(filename) || 'application/octet-stream';
+
+    // create upload stream and write buffer into it
+    const uploadStream = bucket.openUploadStream(filename, { contentType });
+    uploadStream.end(req.file.buffer);
+
+    uploadStream.on('error', (err) => {
+      console.error('Upload error', err);
+      if (!res.headersSent) return res.status(500).json({ error: 'Upload failed' });
+    });
+
+    uploadStream.on('finish', async (file) => {
+      try {
+        // store metadata to filemetas
+        const fm = new FileMeta(db);
+        const meta = {
+          filename: file.filename,
+          fileId: file._id,
+          length: file.length,
+          contentType: file.contentType,
+          uploadedAt: new Date()
+        };
+        await fm.create(meta);
+        // convert fileId to string for client convenience
+        const sendMeta = { ...meta, fileId: file._id.toString() };
+        res.json({ ok: true, file: sendMeta });
+      } catch (e) {
+        console.error('Error storing metadata', e);
+        if (!res.headersSent) res.status(500).json({ error: 'Metadata save failed' });
+      }
+    });
+  } catch (err) {
+    console.error(err);
+    if (!res.headersSent) res.status(500).json({ error: 'Server error' });
+  }
+});
+
+// GET /api/files - list
+router.get('/', async (req, res) => {
+  try {
+    const db = req.app.locals.db;
+    const fm = new FileMeta(db);
+    const list = await fm.list();
+    // convert ObjectId to string for the client
+    const mapped = list.map((i) => ({
+      ...i,
+      _id: i._id.toString(),
+      fileId: i.fileId.toString()
+    }));
+    res.json(mapped);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
+// GET /api/files/:id - download by fileId (GridFS _id)
+router.get('/:id', async (req, res) => {
+  try {
+    const db = req.app.locals.db;
+    const GridFSBucket = req.app.locals.GridFSBucket;
+    if (!db || !GridFSBucket) {
+      console.error('Database or GridFSBucket not initialized on app.locals');
+      return res.status(500).json({ error: 'Server not initialized' });
+    }
+
+    const bucket = new GridFSBucket(db, { bucketName: 'documents' });
+    const fileId = new ObjectId(req.params.id);
+
+    // Find file information in files collection
+    const filesColl = db.collection('documents.files');
+    const fileDoc = await filesColl.findOne({ _id: fileId });
+    if (!fileDoc) return res.status(404).json({ error: 'File not found' });
+
+    res.setHeader('Content-Type', fileDoc.contentType || 'application/octet-stream');
+    res.setHeader('Content-Disposition', `attachment; filename="${fileDoc.filename}"`);
+
+    const downloadStream = bucket.openDownloadStream(fileId);
+    downloadStream.on('error', (err) => {
+      console.error('Download error', err);
+      if (!res.headersSent) return res.status(404).json({ error: 'Download failed' });
+      res.end();
+    });
+    downloadStream.pipe(res);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
+module.exports = router;
